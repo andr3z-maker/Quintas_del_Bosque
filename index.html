@@ -908,6 +908,8 @@ const SESSION_KEY = 'qb-session';
 let session = null; // { access_token, refresh_token, expires_at }
 // Columnas de vecinos_qb legibles por cualquier usuario (el teléfono no)
 const VECINO_COLS = 'id,nombre,lote,fecha_desde,fecha_hasta,created_at';
+// Primer mes con registros en la app
+const PERIODO_INICIO = '2026-01';
 
 // ── DEMO MODE (sin Supabase real) ──
 const DEMO = SUPA_URL.includes('TU_PROYECTO');
@@ -932,7 +934,7 @@ let tipoMov = 'ingreso';
 let filtroTipo = '';
 let filtroCat = '';
 let filtroMes = null; // { anio, mes } o null = todos
-let filtroVecino = ''; // nombre vecino o ''
+let filtroVecino = ''; // id del vecino o ''
 let detalleId = null;
 let editVecinoId = null;
 // Archivos pendientes de subir
@@ -1211,6 +1213,7 @@ function renderTodo() {
   renderMesResumen();
   renderChipsCat();
   renderFiltroVecinoSelect();
+  if (filtroVecino) renderGraficoVecino(filtroVecino);
   renderMovimientos();
   renderCuotas();
   renderVecinos();
@@ -1227,22 +1230,25 @@ function renderFiltroVecinoSelect() {
   sel.innerHTML = '<option value="">Todos los vecinos</option>';
   [...vecinos].sort((a,b)=>a.nombre.localeCompare(b.nombre)).forEach(v => {
     const o = document.createElement('option');
-    o.value = v.nombre;
+    o.value = v.id;
     o.textContent = v.nombre + ' · Lote ' + v.lote;
-    if (v.nombre === val) o.selected = true;
+    if (v.id === val) o.selected = true;
     sel.appendChild(o);
   });
+  // Si el vecino filtrado ya no existe, quitar el filtro
+  if (filtroVecino && !vecinos.some(v => v.id === filtroVecino)) setFiltroVecino('');
 }
 
-function setFiltroVecino(nombre) {
-  filtroVecino = nombre;
+function setFiltroVecino(id) {
+  filtroVecino = id;
+  document.getElementById('filtro-vecino').value = id;
   const wrap = document.getElementById('grafico-vecino-wrap');
-  wrap.style.display = nombre ? '' : 'none';
-  if (nombre) renderGraficoVecino(nombre);
+  wrap.style.display = id ? '' : 'none';
+  if (id) renderGraficoVecino(id);
   renderMovimientos();
 }
 
-function renderGraficoVecino(nombre) {
+function renderGraficoVecino(vid) {
   // Últimos 6 meses
   const meses = [];
   const hoy = new Date();
@@ -1253,12 +1259,9 @@ function renderGraficoVecino(nombre) {
   const MESES_CORTO = ['Ene','Feb','Mar','Abr','May','Jun','Jul','Ago','Sep','Oct','Nov','Dic'];
   const pagos = meses.map(({ anio, mes }) => {
     // Buscar por periodo si existe, sino por fecha
-    const vecObj = vecinos.find(v => v.nombre === nombre);
-    const vid = vecObj ? vecObj.id : null;
     const movsMes = movimientos.filter(m => {
       if (m.tipo !== 'ingreso' || m.cat !== 'Cuota') return false;
-      if (vid && m.vecino_id !== vid) return false;
-      if (!vid && m.vecino_nombre !== nombre) return false;
+      if (m.vecino_id !== vid) return false;
       if (m.periodo) return m.periodo === anio + '-' + String(mes).padStart(2,'0');
       const [y, mo] = m.fecha.split('-').map(Number);
       return y === anio && mo === mes;
@@ -1280,8 +1283,15 @@ function renderGraficoVecino(nombre) {
 //  PANEL CUOTAS (semáforo)
 // ══════════════════════════════════════════════
 
+// Mes que muestra el panel Cuotas: el elegido, o el actual si se ve "Todo el historial"
+function mesCuotas() {
+  if (filtroMes) return filtroMes;
+  const hoy = new Date();
+  return hoy.getFullYear() < 2026 ? { anio: 2026, mes: 1 } : { anio: hoy.getFullYear(), mes: hoy.getMonth() + 1 };
+}
+
 function renderCuotas() {
-  const mesCuotasActual = filtroMes || { anio: 2026, mes: 1 };
+  const mesCuotasActual = mesCuotas();
   const MESES = ['Enero','Febrero','Marzo','Abril','Mayo','Junio','Julio','Agosto','Septiembre','Octubre','Noviembre','Diciembre'];
 
   const tbody = document.getElementById('cuotas-tbody');
@@ -1324,10 +1334,14 @@ function renderCuotas() {
       return y === anioAnt && mo === mesAnt;
     });
 
+    // Solo hay mora si el vecino ya estaba el mes anterior y ese mes tiene registros (desde Ene 2026)
+    const debiaMesAnterior = periodoAntKey >= PERIODO_INICIO
+      && (!v.fecha_desde || v.fecha_desde <= periodoAntKey);
+
     let estadoHtml;
     if (totalActual > 0) {
       estadoHtml = `<span class="est-chip est-pagado">✓ Pagó</span>`;
-    } else if (!pagoAnterior) {
+    } else if (!pagoAnterior && debiaMesAnterior) {
       estadoHtml = `<span class="est-chip est-mora">⚠ Mora</span>`;
     } else {
       estadoHtml = `<span class="est-chip est-debe">✗ Debe</span>`;
@@ -1349,8 +1363,8 @@ function renderCuotas() {
 
 // ── SALDO ──
 function renderSaldo() {
-  const ing = movimientos.filter(m=>m.tipo==='ingreso').reduce((s,m)=>s+m.monto,0);
-  const egr = movimientos.filter(m=>m.tipo==='egreso').reduce((s,m)=>s+m.monto,0);
+  const ing = movimientos.filter(m=>m.tipo==='ingreso').reduce((s,m)=>s+Number(m.monto),0);
+  const egr = movimientos.filter(m=>m.tipo==='egreso').reduce((s,m)=>s+Number(m.monto),0);
   document.getElementById('saldo-val').textContent = fmt(ing - egr);
   document.getElementById('tot-ing').textContent = '$' + fmt(ing);
   document.getElementById('tot-egr').textContent = '$' + fmt(egr);
@@ -1380,11 +1394,7 @@ function renderMovimientos() {
       return y === filtroMes.anio && mo === filtroMes.mes;
     });
   }
-  if (filtroVecino) {
-    const vObj = vecinos.find(v => v.nombre === filtroVecino);
-    const vid  = vObj ? vObj.id : null;
-    list = list.filter(m => vid ? m.vecino_id === vid : m.vecino_nombre === filtroVecino);
-  }
+  if (filtroVecino) list = list.filter(m => m.vecino_id === filtroVecino);
   if (filtroTipo) list = list.filter(m=>m.tipo===filtroTipo);
   if (filtroCat)  list = list.filter(m=>m.cat===filtroCat);
 
@@ -1501,12 +1511,14 @@ function renderEgrCatSelect() {
 //  NAVEGACIÓN MES
 // ══════════════════════════════════════════════
 function cambiarMes(delta) {
+  // Desde "Todo el historial", las flechas vuelven primero al mes actual
+  let anio, mes;
   if (!filtroMes) {
-    const hoy = new Date();
-    filtroMes = { anio: hoy.getFullYear(), mes: hoy.getMonth() + 1 };
+    ({ anio, mes } = mesCuotas());
+  } else {
+    ({ anio, mes } = filtroMes);
+    mes += delta;
   }
-  let { anio, mes } = filtroMes;
-  mes += delta;
   if (mes > 12) { mes = 1; anio++; }
   if (mes < 1)  { mes = 12; anio--; }
   // No retroceder antes de Enero 2026
@@ -1532,7 +1544,8 @@ function renderMesLabel() {
   const lblC = document.getElementById('cuotas-mes-label');
   if (!filtroMes) {
     if (lbl) { lbl.textContent = 'Todo el historial'; lbl.classList.add('all'); }
-    if (lblC) lblC.textContent = 'Todo el historial';
+    const mc = mesCuotas();
+    if (lblC) lblC.textContent = M[mc.mes - 1] + ' ' + mc.anio + ' (mes actual)';
   } else {
     const txt = M[filtroMes.mes - 1] + ' ' + filtroMes.anio;
     if (lbl) { lbl.textContent = txt; lbl.classList.remove('all'); }
@@ -1717,11 +1730,7 @@ function exportarPDF() {
       return y === filtroMes.anio && mo === filtroMes.mes;
     });
   }
-  if (filtroVecino) {
-    const vObj = vecinos.find(v => v.nombre === filtroVecino);
-    const vid  = vObj ? vObj.id : null;
-    list = list.filter(m => vid ? m.vecino_id === vid : m.vecino_nombre === filtroVecino);
-  }
+  if (filtroVecino) list = list.filter(m => m.vecino_id === filtroVecino);
   if (filtroTipo) list = list.filter(m=>m.tipo===filtroTipo);
   if (filtroCat)  list = list.filter(m=>m.cat===filtroCat);
 
@@ -2000,7 +2009,7 @@ function abrirEditarMov() {
     sel.innerHTML = '';
     [...vecinos].sort((a,b)=>a.nombre.localeCompare(b.nombre)).forEach(v => {
       const o = document.createElement('option');
-      o.value = v.nombre;
+      o.value = v.id;
       o.textContent = v.nombre + ' (Lote ' + v.lote + ')';
       if (m.vecino_id === v.id) o.selected = true;
       sel.appendChild(o);
@@ -2022,9 +2031,9 @@ async function guardarEditMov() {
   }
   const periodo = document.getElementById('edit-periodo-wrap').style.display !== 'none'
     ? document.getElementById('edit-periodo').value : m.periodo;
-  const vecinoNombre = document.getElementById('edit-vecino-wrap').style.display !== 'none'
+  const vecinoIdSel = document.getElementById('edit-vecino-wrap').style.display !== 'none'
     ? document.getElementById('edit-vecino').value : null;
-  const vecObj2 = vecinoNombre ? vecinos.find(v=>v.nombre===vecinoNombre) : null;
+  const vecObj2 = vecinoIdSel ? vecinos.find(v=>v.id===vecinoIdSel) : null;
   const vecino_id_edit   = vecObj2 ? vecObj2.id   : m.vecino_id;
   const vecino_nombre_ed = vecObj2 ? vecObj2.nombre: m.vecino_nombre;
   const vecino_lote_ed   = vecObj2 ? vecObj2.lote  : m.vecino_lote;
@@ -2180,8 +2189,8 @@ async function guardarCategoria() {
   const icono  = document.getElementById('nc-icono').value.trim() || '📋';
   const err    = document.getElementById('cat-form-err');
   if (!nombre) { err.textContent='Escribí el nombre.'; err.classList.add('show'); return; }
-  // Solo verificar duplicado si es nueva
-  if (!editCatId && categorias.find(c=>c.nombre.toLowerCase()===nombre.toLowerCase())) {
+  // No repetir nombres (al editar, se excluye la propia categoría)
+  if (categorias.find(c=>c.id!==editCatId && c.nombre.toLowerCase()===nombre.toLowerCase())) {
     err.textContent='Ya existe esa categoría.'; err.classList.add('show'); return;
   }
   err.classList.remove('show');
@@ -2193,9 +2202,15 @@ async function guardarCategoria() {
       if (c) { c.nombre = nombre; c.icono = icono; }
     } else {
       try {
+        // La base actualiza sola los movimientos de esta categoría (FK on update cascade)
         await sb('categorias_qb?id=eq.'+editCatId, { method:'PATCH', body: JSON.stringify({nombre,icono}), headers:{Prefer:'return=minimal'} });
         const c = categorias.find(x=>x.id===editCatId);
-        if (c) { c.nombre = nombre; c.icono = icono; }
+        if (c) {
+          const anterior = c.nombre;
+          c.nombre = nombre; c.icono = icono;
+          movimientos.forEach(m => { if (m.cat === anterior) m.cat = nombre; });
+          if (filtroCat === anterior) filtroCat = nombre;
+        }
       } catch(e) { toast('Error: '+e.message); return; }
     }
     toast('Categoría actualizada ✓');
@@ -2215,9 +2230,7 @@ async function guardarCategoria() {
   editCatId = null;
   document.getElementById('form-cat').querySelector('.inline-form-title').textContent = 'Nueva categoría';
   toggleFormCat();
-  renderCategorias();
-  renderChipsCat();
-  renderEgrCatSelect();
+  renderTodo();
 }
 async function eliminarCategoria(id) {
   const c = categorias.find(x=>x.id===id);
@@ -2229,9 +2242,9 @@ async function eliminarCategoria(id) {
   if (DEMO) { categorias = categorias.filter(x=>x.id!==id); }
   else {
     try { await sb('categorias_qb?id=eq.'+id, { method:'DELETE', headers:{Prefer:'return=minimal'} }); categorias = categorias.filter(x=>x.id!==id); }
-    catch(e) { toast('Error: '+e.message); return; }
+    catch(e) { toast(e.code === '23503' ? 'Hay movimientos con esta categoría' : 'Error: '+e.message); return; }
   }
-  renderCategorias();
+  renderTodo();
   toast('Categoría eliminada');
 }
 
