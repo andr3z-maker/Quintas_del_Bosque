@@ -899,8 +899,7 @@ textarea { resize: vertical; min-height: 72px; }
 // ══════════════════════════════════════════════
 const SUPA_URL = 'https://txlnrmnfdsxtvkhrrqli.supabase.co';
 const SUPA_KEY = 'sb_publishable_VT-aZicNf3vXBxNjL6m1Pw_qvOdwsFv';
-const SMS_ENDPOINT = 'https://v0lxf4hk4l.execute-api.us-east-1.amazonaws.com/default/quintas-sms';
-const SMS_API_KEY  = 'quintas2026';
+// Los SMS los envía la Edge Function qb-sms (la clave del servicio queda en el servidor)
 
 // Usuarios: "consorcio" (admin) y "vecino" (solo lectura).
 // El nombre de usuario se traduce al email de la cuenta en Supabase Auth.
@@ -1844,19 +1843,13 @@ async function guardarMovimiento() {
       vecino_id, vecino_nombre, vecino_lote,
       periodo,
     };
-    if (!await saveMov(mov)) return;
+    const guardado = await saveMov(mov);
+    if (!guardado) return;
 
-    // Enviar SMS si es cuota y el vecino tiene teléfono
+    // Avisar por SMS si es cuota y el vecino tiene teléfono (no bloquea el guardado)
     if (cat === 'Cuota' && vecino_id) {
       const vecSMS = vecinos.find(v => v.id === vecino_id);
-      if (vecSMS && vecSMS.telefono) {
-        const MESES = ['Enero','Febrero','Marzo','Abril','Mayo','Junio','Julio','Agosto','Septiembre','Octubre','Noviembre','Diciembre'];
-        const periodo = document.getElementById('ing-periodo')?.value || periodoHoy();
-        const [py, pm] = periodo.split('-').map(Number);
-        const periodoTxt = MESES[pm-1] + ' ' + py;
-        const msg = `Quintas del Bosque: Pago $${fmt(monto)} - ${periodoTxt} registrado. Gracias!`;
-        enviarSMS(vecSMS.telefono, msg);
-      }
+      if (vecSMS && vecSMS.telefono) enviarSMS(guardado.id);
     }
 
   } else {
@@ -1884,7 +1877,7 @@ async function guardarMovimiento() {
 async function saveMov(mov) {
   if (DEMO) {
     mov.comprobante_url = null;
-    movimientos.unshift(mov); return true;
+    movimientos.unshift(mov); return mov;
   }
   try {
     const saved = await sb('movimientos_qb', { method:'POST', body: JSON.stringify({
@@ -1903,7 +1896,7 @@ async function saveMov(mov) {
       vecino_lote:   vecObj ? vecObj.lote   : null,
     };
     movimientos.unshift(nuevo);
-    return true;
+    return nuevo;
   } catch(e) {
     const err = document.getElementById('mov-err');
     err.textContent = 'Error al guardar: ' + e.message;
@@ -2306,18 +2299,25 @@ function toast(msg) {
 // ══════════════════════════════════════════════
 //  ENVIAR SMS
 // ══════════════════════════════════════════════
-async function enviarSMS(telefono, mensaje) {
-  if (!telefono || DEMO) return;
+// Pide a la Edge Function qb-sms que avise al vecino del pago registrado.
+// El navegador solo manda el id: teléfono, texto y clave se resuelven en el servidor.
+async function enviarSMS(movimientoId) {
+  if (!movimientoId || DEMO) return;
   try {
-    // Usar text/plain para evitar preflight CORS
-    await fetch(SMS_ENDPOINT, {
+    const res = await fetch(SUPA_URL + '/functions/v1/qb-sms', {
       method: 'POST',
-      mode: 'no-cors',
-      headers: { 'Content-Type': 'text/plain' },
-      body: JSON.stringify({ telefono, mensaje, api_key: SMS_API_KEY }),
+      headers: {
+        'apikey': SUPA_KEY,
+        'Authorization': 'Bearer ' + await getAccessToken(),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ movimiento_id: movimientoId }),
     });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.enviado) toast('SMS enviado al vecino ✓');
+    else if (!res.ok) toast('⚠️ SMS no enviado: ' + (data.error || res.statusText));
   } catch(e) {
-    console.warn('SMS no enviado:', e.message);
+    toast('⚠️ SMS no enviado: ' + e.message);
   }
 }
 
