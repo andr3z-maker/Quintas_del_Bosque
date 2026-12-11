@@ -552,14 +552,14 @@ textarea { resize: vertical; min-height: 72px; }
   <div class="login-form">
     <div>
       <label class="field-label">Usuario</label>
-      <input type="text" id="inp-user" placeholder="usuario" autocomplete="off" autocapitalize="none">
+      <input type="text" id="inp-user" placeholder="consorcio o vecino" autocomplete="username" autocapitalize="none">
     </div>
     <div>
       <label class="field-label">Contraseña</label>
-      <input type="password" id="inp-pass" placeholder="••••••">
+      <input type="password" id="inp-pass" placeholder="••••••" autocomplete="current-password">
     </div>
     <div id="login-err" class="alert alert-error">Usuario o contraseña incorrectos.</div>
-    <button class="btn btn-primary" onclick="doLogin()">Ingresar</button>
+    <button class="btn btn-primary" id="btn-login" onclick="doLogin()">Ingresar</button>
   </div>
 </div>
 
@@ -860,7 +860,7 @@ textarea { resize: vertical; min-height: 72px; }
     <div class="form-field">
       <label class="field-label">Usuario</label>
       <select id="pass-usuario">
-        <option value="admin">Admin</option>
+        <option value="admin">Consorcio</option>
         <option value="vecino">Vecino</option>
       </select>
     </div>
@@ -894,19 +894,21 @@ textarea { resize: vertical; min-height: 72px; }
 <script>
 // ══════════════════════════════════════════════
 //  CONFIGURACIÓN SUPABASE
-//  Reemplazá estas dos constantes con tus datos
+//  La clave publicable es pública por diseño: los permisos los controlan
+//  el login (Supabase Auth) y las políticas RLS de las tablas *_qb.
 // ══════════════════════════════════════════════
-const SUPA_URL = 'https://odibssskjtanbxanbgsx.supabase.co';
-const SUPA_KEY = 'sb_publishable_kCvu-kXjjiS4ZAwrtUrhng_FJaU8vle';
+const SUPA_URL = 'https://txlnrmnfdsxtvkhrrqli.supabase.co';
+const SUPA_KEY = 'sb_publishable_VT-aZicNf3vXBxNjL6m1Pw_qvOdwsFv';
 const SMS_ENDPOINT = 'https://v0lxf4hk4l.execute-api.us-east-1.amazonaws.com/default/quintas-sms';
 const SMS_API_KEY  = 'quintas2026';
 
-// ── USUARIOS (local, sin tabla) ──
-// Contraseñas base (se sobreescriben con lo que viene de Supabase/config)
-const USERS = {
-  admin:  { pass: '1234',             nombre: 'Admin',  rol: 'admin'  },
-  vecino: { pass: 'quintasdelbosque', nombre: 'Vecino', rol: 'vecino' },
-};
+// Usuarios: "consorcio" (admin) y "vecino" (solo lectura).
+// El nombre de usuario se traduce al email de la cuenta en Supabase Auth.
+const EMAIL_DOMINIO = 'quintasdelbosque.local';
+const SESSION_KEY = 'qb-session';
+let session = null; // { access_token, refresh_token, expires_at }
+// Columnas de vecinos_qb legibles por cualquier usuario (el teléfono no)
+const VECINO_COLS = 'id,nombre,lote,fecha_desde,fecha_hasta,created_at';
 
 // ── DEMO MODE (sin Supabase real) ──
 const DEMO = SUPA_URL.includes('TU_PROYECTO');
@@ -958,18 +960,15 @@ let demoNextId = 10;
 //  SUPABASE HELPER
 // ══════════════════════════════════════════════
 async function sb(path, opts = {}) {
-  // Con las nuevas publishable keys (sb_publishable_...) la key va SOLO en apikey,
-  // NO en Authorization (que debe estar vacío o con un JWT de usuario)
-  const isNewKey = SUPA_KEY.startsWith('sb_publishable_') || SUPA_KEY.startsWith('sb_secret_');
+  // La publishable key va en apikey; el JWT del usuario logueado en Authorization
+  const token = await getAccessToken();
   const headers = {
     'apikey': SUPA_KEY,
     'Content-Type': 'application/json',
     'Prefer': opts.prefer || 'return=representation',
+    ...(token ? { 'Authorization': 'Bearer ' + token } : {}),
     ...(opts.headers || {}),
   };
-  if (!isNewKey) {
-    headers['Authorization'] = 'Bearer ' + SUPA_KEY;
-  }
   const { headers: _h, prefer: _p, ...fetchOpts } = opts;
   const res = await fetch(SUPA_URL + '/rest/v1/' + path, {
     headers,
@@ -977,19 +976,104 @@ async function sb(path, opts = {}) {
   });
   if (!res.ok) {
     const e = await res.json().catch(() => ({}));
-    throw new Error(e.message || e.error_description || res.statusText);
+    if (res.status === 401 && currentUser) { sesionVencida(); }
+    const err = new Error(e.message || e.error_description || res.statusText);
+    err.code = e.code;
+    throw err;
   }
-  return res.status === 204 ? null : res.json();
+  if (res.status === 204) return null;
+  const txt = await res.text();
+  return txt ? JSON.parse(txt) : null;
+}
+
+// ══════════════════════════════════════════════
+//  AUTH (Supabase Auth vía REST)
+// ══════════════════════════════════════════════
+async function authFetch(path, body, token) {
+  const res = await fetch(SUPA_URL + '/auth/v1/' + path, {
+    method: body === undefined ? 'GET' : (path === 'user' ? 'PUT' : 'POST'),
+    headers: {
+      'apikey': SUPA_KEY,
+      'Content-Type': 'application/json',
+      ...(token ? { 'Authorization': 'Bearer ' + token } : {}),
+    },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(data.msg || data.error_description || data.message || res.statusText);
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+
+function guardarSesion(data) {
+  session = {
+    access_token: data.access_token,
+    refresh_token: data.refresh_token,
+    expires_at: data.expires_at || (Math.floor(Date.now()/1000) + (data.expires_in || 3600)),
+  };
+  localStorage.setItem(SESSION_KEY, JSON.stringify(session));
+}
+
+function borrarSesion() {
+  session = null;
+  localStorage.removeItem(SESSION_KEY);
+}
+
+async function getAccessToken() {
+  if (!session) return null;
+  // Renovar si vence en menos de 60 segundos
+  if (session.expires_at - 60 < Math.floor(Date.now()/1000)) {
+    try {
+      const data = await authFetch('token?grant_type=refresh_token', { refresh_token: session.refresh_token });
+      guardarSesion(data);
+    } catch(e) {
+      borrarSesion();
+      return null;
+    }
+  }
+  return session.access_token;
+}
+
+function emailDeUsuario(u) {
+  return u.includes('@') ? u : u + '@' + EMAIL_DOMINIO;
+}
+
+// Trae el perfil (nombre y rol) del usuario logueado desde usuarios_qb
+async function cargarPerfil() {
+  const rows = await sb('usuarios_qb?select=usuario,nombre,rol');
+  if (!rows || !rows.length) throw new Error('Este usuario no tiene acceso a Quintas del Bosque.');
+  return rows[0];
+}
+
+function sesionVencida() {
+  borrarSesion();
+  currentUser = null;
+  closeAllModals();
+  showScreen('login');
+  toast('La sesión venció, ingresá de nuevo');
 }
 
 // ══════════════════════════════════════════════
 //  INICIALIZACIÓN
 // ══════════════════════════════════════════════
-window.addEventListener('load', () => {
+window.addEventListener('load', async () => {
   const theme = localStorage.getItem('bq-theme') || 'dark';
   document.documentElement.setAttribute('data-theme', theme);
   updateThemeIcon(theme);
-  setTimeout(() => showScreen('login'), 600);
+  // Si hay una sesión guardada, entrar directo
+  try { session = JSON.parse(localStorage.getItem(SESSION_KEY) || 'null'); } catch(e) { session = null; }
+  if (session && await getAccessToken()) {
+    try {
+      const perfil = await cargarPerfil();
+      currentUser = { user: perfil.usuario, nombre: perfil.nombre, rol: perfil.rol };
+      initApp();
+      return;
+    } catch(e) { borrarSesion(); }
+  }
+  showScreen('login');
 });
 
 function showScreen(id) {
@@ -1017,34 +1101,35 @@ function updateThemeIcon(t) {
 async function doLogin() {
   const u = document.getElementById('inp-user').value.trim().toLowerCase();
   const p = document.getElementById('inp-pass').value;
-  const found = USERS[u];
-  if (!found) { document.getElementById('login-err').classList.add('show'); return; }
-
-  // Si es admin y no es DEMO, verificar contraseña actualizada en Supabase
-  if (!DEMO) {
-    try {
-      const cfg = await sb('config?clave=in.(pass_admin,pass_vecino)&select=clave,valor');
-      if (cfg) {
-        const pa = cfg.find(x=>x.clave==='pass_admin');
-        const pv = cfg.find(x=>x.clave==='pass_vecino');
-        if (pa) USERS.admin.pass  = pa.valor;
-        if (pv) USERS.vecino.pass = pv.valor;
-      }
-    } catch(e) { /* si falla, usa la pass local */ }
+  const errEl = document.getElementById('login-err');
+  errEl.classList.remove('show');
+  if (!u || !p) { errEl.textContent = 'Completá usuario y contraseña.'; errEl.classList.add('show'); return; }
+  const btn = document.getElementById('btn-login');
+  btn.disabled = true;
+  try {
+    const data = await authFetch('token?grant_type=password', { email: emailDeUsuario(u), password: p });
+    guardarSesion(data);
+    const perfil = await cargarPerfil();
+    currentUser = { user: perfil.usuario, nombre: perfil.nombre, rol: perfil.rol };
+    document.getElementById('inp-pass').value = '';
+    initApp();
+  } catch(e) {
+    borrarSesion();
+    errEl.textContent = (e.status === 400 || e.status === 401)
+      ? 'Usuario o contraseña incorrectos.'
+      : (e.message || 'No se pudo ingresar.');
+    errEl.classList.add('show');
+  } finally {
+    btn.disabled = false;
   }
-
-  if (found.pass !== p) {
-    document.getElementById('login-err').classList.add('show'); return;
-  }
-  document.getElementById('login-err').classList.remove('show');
-  currentUser = { user: u, ...found };
-  initApp();
 }
 ['inp-user','inp-pass'].forEach(id =>
   document.getElementById(id).addEventListener('keydown', e => { if(e.key==='Enter') doLogin(); })
 );
 
 function doLogout() {
+  if (session) authFetch('logout', {}, session.access_token).catch(() => {});
+  borrarSesion();
   currentUser = null;
   closeAllModals();
   showScreen('login');
@@ -1091,11 +1176,19 @@ async function loadData() {
   // Cargar datos principales
   try {
     const [v, m, c] = await Promise.all([
-      sb('vecinos?order=nombre'),
-      sb('movimientos?select=*,vecino:vecinos(id,nombre,lote)&order=fecha.desc'),
-      sb('categorias?order=nombre'),
+      sb('vecinos_qb?select=' + VECINO_COLS + '&order=nombre'),
+      sb('movimientos_qb?select=*,vecino:vecinos_qb(id,nombre,lote)&order=fecha.desc'),
+      sb('categorias_qb?order=nombre'),
     ]);
     vecinos = v || [];
+    // Los teléfonos solo los puede leer el consorcio (función protegida)
+    if (currentUser.rol === 'admin') {
+      try {
+        const tels = await sb('rpc/qb_vecinos_telefonos', { method: 'POST', body: '{}' });
+        const porId = Object.fromEntries((tels || []).map(t => [t.id, t.telefono]));
+        vecinos.forEach(x => { x.telefono = porId[x.id] || null; });
+      } catch(e) { console.warn('Teléfonos no disponibles:', e.message); }
+    }
     movimientos = (m || []).map(x => ({
       ...x,
       desc: x.descripcion,
@@ -1107,17 +1200,6 @@ async function loadData() {
     categorias = c || [];
   } catch(err) {
     toast('Error al cargar datos: ' + err.message);
-  }
-  // Cargar config por separado (no bloquea si falla)
-  try {
-    const cfg = await sb('config?select=clave,valor');
-    if (cfg) {
-      const passAdmin = cfg.find(x => x.clave === 'pass_admin');
-      if (passAdmin) USERS.admin.pass = passAdmin.valor;
-    }
-  } catch(e) {
-    // Si falla config, seguimos con contraseña por defecto
-    console.warn('Config no disponible:', e.message);
   }
 }
 
@@ -1254,8 +1336,8 @@ function renderCuotas() {
 
     const tr = document.createElement('tr');
     tr.innerHTML = `
-      <td class="vecino-cell">${v.nombre}</td>
-      <td class="lote-cell">${v.lote}</td>
+      <td class="vecino-cell">${esc(v.nombre)}</td>
+      <td class="lote-cell">${esc(v.lote)}</td>
       <td>${estadoHtml}</td>
       <td style="font-size:12px;color:var(--text-dim)">${totalActual > 0 ? '$'+fmt(totalActual) : '—'}</td>`;
     tbody.appendChild(tr);
@@ -1336,11 +1418,11 @@ function renderMovimientos() {
       card.innerHTML = `
         <div class="mov-icon ${m.tipo}">${ico}</div>
         <div class="mov-info">
-          <div class="mov-desc">${m.desc}</div>
+          <div class="mov-desc">${esc(m.desc)}</div>
           <div class="mov-meta">
             <span>${fmtFecha(m.fecha)}</span>
-            <span class="cat-pill">${m.cat||''}</span>
-            ${vecinoLabel ? `<span style="color:var(--text-dim);font-size:11px">· ${vecinoLabel}</span>` : ''}
+            <span class="cat-pill">${esc(m.cat)}</span>
+            ${vecinoLabel ? `<span style="color:var(--text-dim);font-size:11px">· ${esc(vecinoLabel)}</span>` : ''}
           </div>
         </div>
         <div class="mov-amount ${m.tipo==='ingreso'?'text-green':'text-red'}">
@@ -1366,8 +1448,8 @@ function renderVecinos() {
     card.innerHTML = `
       <div class="mov-icon ${inactivo?'egreso':'ingreso'}" style="font-size:15px">🏡</div>
       <div class="item-card-info">
-        <div class="name">${v.nombre} ${inactivo ? '<span style="font-size:10px;color:var(--red);font-weight:600">INACTIVO</span>' : ''}</div>
-        <div class="sub">Lote ${v.lote} · Desde ${fmtPeriodo(v.fecha_desde)}${v.fecha_hasta ? ' · Hasta ' + fmtPeriodo(v.fecha_hasta) : ''}</div>
+        <div class="name">${esc(v.nombre)} ${inactivo ? '<span style="font-size:10px;color:var(--red);font-weight:600">INACTIVO</span>' : ''}</div>
+        <div class="sub">Lote ${esc(v.lote)} · Desde ${fmtPeriodo(v.fecha_desde)}${v.fecha_hasta ? ' · Hasta ' + fmtPeriodo(v.fecha_hasta) : ''}</div>
       </div>
       <div class="item-card-actions">
         <button class="btn-sm btn-ghost" onclick="editVecino('${v.id}')">✏️</button>
@@ -1391,9 +1473,9 @@ function renderCategorias() {
     card.className = 'item-card';
     const esFija = CATS_FIJAS.includes(c.nombre);
     card.innerHTML = `
-      <div class="mov-icon egreso" style="font-size:17px">${c.icono||'📋'}</div>
+      <div class="mov-icon egreso" style="font-size:17px">${esc(c.icono||'📋')}</div>
       <div class="item-card-info">
-        <div class="name">${c.nombre}</div>
+        <div class="name">${esc(c.nombre)}</div>
         ${esFija ? '<div class="sub" style="color:var(--gold)">Categoría del sistema</div>' : ''}
       </div>
       <div class="item-card-actions">
@@ -1613,76 +1695,11 @@ function renderIngVecinoSelect() {
   });
 }
 
-// ── COMPROBANTE: UI ──
-function onCompFile(prefix) {
-  const input = document.getElementById(prefix + '-comp-file');
-  const file = input.files[0];
-  if (!file) return;
-  compFiles[prefix] = file;
-  const nameEl = document.getElementById(prefix + '-comp-name');
-  nameEl.textContent = file.name;
-  nameEl.style.display = 'block';
-  const previewWrap = document.getElementById(prefix + '-comp-preview-wrap');
-  const previewImg  = document.getElementById(prefix + '-comp-preview-img');
-  if (file.type.startsWith('image/')) {
-    const reader = new FileReader();
-    reader.onload = e => { previewImg.src = e.target.result; };
-    reader.readAsDataURL(file);
-    previewWrap.style.display = 'block';
-    previewImg.style.display = 'block';
-  } else {
-    previewImg.style.display = 'none';
-    previewWrap.style.display = 'block';
-  }
-}
-
-function clearComp(prefix) {
-  compFiles[prefix] = null;
-  const f = document.getElementById(prefix + '-comp-file');
-  if (f) f.value = '';
-  const n = document.getElementById(prefix + '-comp-name');
-  if (n) n.style.display = 'none';
-  const w = document.getElementById(prefix + '-comp-preview-wrap');
-  if (w) w.style.display = 'none';
-}
-
+// ── COMPROBANTES ──
+// La carga de comprobantes está deshabilitada (no hay campo en el formulario).
+// Los movimientos que ya tengan comprobante_url se siguen mostrando en el detalle.
 function resetComps() {
   compFiles = { ing: null, egr: null };
-}
-
-// ── COMPROBANTE: UPLOAD A SUPABASE STORAGE ──
-async function uploadComprobante(file, movId) {
-  if (!file || DEMO) return null;
-  try {
-    const ext = file.name.split('.').pop().toLowerCase();
-    const path = movId + '_' + Date.now() + '.' + ext;
-
-    // Subir archivo al bucket
-    const isNewKey = SUPA_KEY.startsWith('sb_publishable_') || SUPA_KEY.startsWith('sb_secret_');
-    const uploadHeaders = {
-      'apikey': SUPA_KEY,
-      'Content-Type': file.type,
-      'x-upsert': 'true',
-    };
-    if (!isNewKey) uploadHeaders['Authorization'] = 'Bearer ' + SUPA_KEY;
-    const res = await fetch(SUPA_URL + '/storage/v1/object/comprobantes/' + path, {
-      method: 'POST',
-      headers: uploadHeaders,
-      body: file,
-    });
-
-    if (!res.ok) {
-      const errBody = await res.text();
-      throw new Error(errBody || res.statusText);
-    }
-
-    // URL pública del archivo
-    const publicUrl = SUPA_URL + '/storage/v1/object/public/comprobantes/' + path;
-    return publicUrl;
-  } catch(e) {
-    toast('⚠️ Comprobante no se pudo subir: ' + e.message);
-    return null;
-  }
 }
 
 // ══════════════════════════════════════════════
@@ -1717,9 +1734,9 @@ function exportarPDF() {
   const filas = list.map(m => `
     <tr>
       <td>${fmtFecha(m.fecha)}</td>
-      <td>${m.desc}</td>
-      <td>${m.cat||''}</td>
-      <td>${m.vecinos_nombres && m.vecinos_nombres.length ? m.vecinos_nombres[0] : ''}</td>
+      <td>${esc(m.desc)}</td>
+      <td>${esc(m.cat)}</td>
+      <td>${esc(m.vecino_nombre)}</td>
       <td style="text-align:right;color:${m.tipo==='ingreso'?'#2a7d4f':'#c0392b'};font-weight:600">
         ${m.tipo==='ingreso'?'+':'-'}$${fmt(m.monto)}
       </td>
@@ -1827,7 +1844,7 @@ async function guardarMovimiento() {
       vecino_id, vecino_nombre, vecino_lote,
       periodo,
     };
-    await saveMov(mov, compFiles.ing);
+    if (!await saveMov(mov)) return;
 
     // Enviar SMS si es cuota y el vecino tiene teléfono
     if (cat === 'Cuota' && vecino_id) {
@@ -1855,7 +1872,7 @@ async function guardarMovimiento() {
       tipo:'egreso', desc, monto, fecha, cat, por: currentUser.nombre,
       vecino_id: null, vecino_nombre: null, vecino_lote: null,
     };
-    await saveMov(mov, compFiles.egr);
+    if (!await saveMov(mov)) return;
   }
 
   resetComps();
@@ -1864,13 +1881,13 @@ async function guardarMovimiento() {
   toast('Movimiento guardado ✓');
 }
 
-async function saveMov(mov, file) {
+async function saveMov(mov) {
   if (DEMO) {
-    mov.comprobante_url = file ? URL.createObjectURL(file) : null;
-    movimientos.unshift(mov); return;
+    mov.comprobante_url = null;
+    movimientos.unshift(mov); return true;
   }
   try {
-    const saved = await sb('movimientos', { method:'POST', body: JSON.stringify({
+    const saved = await sb('movimientos_qb', { method:'POST', body: JSON.stringify({
       tipo: mov.tipo, descripcion: mov.desc, monto: mov.monto,
       fecha: mov.fecha, cat: mov.cat, por: mov.por,
       vecino_id: mov.vecino_id || null,
@@ -1885,20 +1902,14 @@ async function saveMov(mov, file) {
       vecino_nombre: vecObj ? vecObj.nombre : null,
       vecino_lote:   vecObj ? vecObj.lote   : null,
     };
-    // Subir comprobante si hay archivo
-    if (file) {
-      const url = await uploadComprobante(file, nuevo.id);
-      if (url) {
-        await sb('movimientos?id=eq.' + nuevo.id, {
-          method: 'PATCH',
-          body: JSON.stringify({ comprobante_url: url }),
-          headers: { Prefer: 'return=minimal' },
-        });
-        nuevo.comprobante_url = url;
-      }
-    }
     movimientos.unshift(nuevo);
-  } catch(e) { toast('Error: '+e.message); }
+    return true;
+  } catch(e) {
+    const err = document.getElementById('mov-err');
+    err.textContent = 'Error al guardar: ' + e.message;
+    err.classList.add('show');
+    return false;
+  }
 }
 
 // ── DETALLE ──
@@ -1938,14 +1949,14 @@ function openDetalle(id) {
   document.getElementById('btn-det-del').style.display = currentUser.rol==='admin' ? '' : 'none';
   // Comprobante en detalle
   const compWrap = document.getElementById('det-comp-wrap');
-  if (m.comprobante_url) {
-    const url = m.comprobante_url;
+  const url = urlSegura(m.comprobante_url);
+  if (url) {
     const isPdf = url.toLowerCase().split('?')[0].endsWith('.pdf');
     if (isPdf) {
       compWrap.innerHTML = `
         <div style="margin-top:12px">
           <div style="font-size:11px;letter-spacing:1.5px;text-transform:uppercase;color:var(--text-muted);margin-bottom:6px">Comprobante</div>
-          <a class="det-comp-pdf" href="${url}" target="_blank" rel="noopener">
+          <a class="det-comp-pdf" href="${esc(url)}" target="_blank" rel="noopener">
             <span style="font-size:24px">📄</span>
             <span>Ver comprobante PDF</span>
             <span style="color:var(--gold);font-size:18px">↗</span>
@@ -1955,8 +1966,8 @@ function openDetalle(id) {
       compWrap.innerHTML = `
         <div style="margin-top:12px">
           <div style="font-size:11px;letter-spacing:1.5px;text-transform:uppercase;color:var(--text-muted);margin-bottom:6px">Comprobante</div>
-          <img src="${url}" class="det-comp-img" alt="Comprobante"
-            onclick="openLightbox('${url}')"
+          <img src="${esc(url)}" class="det-comp-img" alt="Comprobante"
+            onclick="openLightbox(this.src)"
             onerror="this.parentElement.innerHTML='<p style=\'font-size:13px;color:var(--text-muted);padding:10px 0\'>No se pudo cargar la imagen</p>'"
           >
           <p style="font-size:11px;color:var(--text-muted);margin-top:6px;text-align:center">Tocá para ampliar</p>
@@ -2029,7 +2040,7 @@ async function guardarEditMov() {
     Object.assign(m, { desc, monto, fecha, periodo, vecino_id: vecino_id_edit, vecino_nombre: vecino_nombre_ed, vecino_lote: vecino_lote_ed });
   } else {
     try {
-      await sb('movimientos?id=eq.'+detalleId, {
+      await sb('movimientos_qb?id=eq.'+detalleId, {
         method: 'PATCH',
         body: JSON.stringify({ descripcion: desc, monto, fecha, periodo, vecino_id: vecino_id_edit }),
         headers: { Prefer: 'return=minimal' },
@@ -2049,7 +2060,7 @@ async function eliminarMovimiento() {
   if (DEMO) {
     movimientos = movimientos.filter(x=>x.id!==detalleId);
   } else {
-    try { await sb('movimientos?id=eq.'+detalleId, { method:'DELETE', prefer:'return=minimal', headers:{Prefer:'return=minimal'} }); movimientos = movimientos.filter(x=>x.id!==detalleId); }
+    try { await sb('movimientos_qb?id=eq.'+detalleId, { method:'DELETE', prefer:'return=minimal', headers:{Prefer:'return=minimal'} }); movimientos = movimientos.filter(x=>x.id!==detalleId); }
     catch(e) { toast('Error: '+e.message); return; }
   }
   closeModal('modal-det');
@@ -2111,27 +2122,36 @@ async function guardarVecino() {
   } else {
     try {
       if (editVecinoId) {
-        await sb('vecinos?id=eq.'+editVecinoId, { method:'PATCH', body: JSON.stringify({nombre,lote,fecha_desde,fecha_hasta,telefono}) });
+        // return=minimal: la respuesta no puede incluir el teléfono (columna protegida)
+        await sb('vecinos_qb?id=eq.'+editVecinoId, { method:'PATCH', body: JSON.stringify({nombre,lote,fecha_desde,fecha_hasta,telefono}), headers:{Prefer:'return=minimal'} });
         const v = vecinos.find(x=>x.id===editVecinoId);
         if(v){v.nombre=nombre;v.lote=lote;v.fecha_desde=fecha_desde;v.fecha_hasta=fecha_hasta;v.telefono=telefono;}
       } else {
-        const saved = await sb('vecinos', { method:'POST', body: JSON.stringify({nombre,lote,fecha_desde,fecha_hasta,telefono}) });
-        vecinos.push(Array.isArray(saved)?saved[0]:saved);
+        const saved = await sb('vecinos_qb?select=' + VECINO_COLS, { method:'POST', body: JSON.stringify({nombre,lote,fecha_desde,fecha_hasta,telefono}) });
+        const nuevo = Array.isArray(saved)?saved[0]:saved;
+        nuevo.telefono = telefono;
+        vecinos.push(nuevo);
       }
     } catch(e) { toast('Error: '+e.message); return; }
   }
+  const msg = editVecinoId ? 'Vecino actualizado ✓' : 'Vecino agregado ✓';
   cancelarVecino();
-  renderVecinos();
-  toast(editVecinoId ? 'Vecino actualizado ✓' : 'Vecino agregado ✓');
+  renderTodo();
+  toast(msg);
 }
 async function eliminarVecino(id) {
   if (!confirm('¿Eliminar este vecino?')) return;
   if (DEMO) { vecinos = vecinos.filter(x=>x.id!==id); }
   else {
-    try { await sb('vecinos?id=eq.'+id, { method:'DELETE', headers:{Prefer:'return=minimal'} }); vecinos = vecinos.filter(x=>x.id!==id); }
-    catch(e) { toast('Error: '+e.message); return; }
+    try { await sb('vecinos_qb?id=eq.'+id, { method:'DELETE', headers:{Prefer:'return=minimal'} }); vecinos = vecinos.filter(x=>x.id!==id); }
+    catch(e) {
+      toast(e.code === '23503'
+        ? 'Tiene pagos registrados: cargale un mes de egreso en vez de borrarlo'
+        : 'Error: '+e.message);
+      return;
+    }
   }
-  renderVecinos();
+  renderTodo();
   toast('Vecino eliminado');
 }
 
@@ -2180,7 +2200,7 @@ async function guardarCategoria() {
       if (c) { c.nombre = nombre; c.icono = icono; }
     } else {
       try {
-        await sb('categorias?id=eq.'+editCatId, { method:'PATCH', body: JSON.stringify({nombre,icono}), headers:{Prefer:'return=minimal'} });
+        await sb('categorias_qb?id=eq.'+editCatId, { method:'PATCH', body: JSON.stringify({nombre,icono}), headers:{Prefer:'return=minimal'} });
         const c = categorias.find(x=>x.id===editCatId);
         if (c) { c.nombre = nombre; c.icono = icono; }
       } catch(e) { toast('Error: '+e.message); return; }
@@ -2192,7 +2212,7 @@ async function guardarCategoria() {
       categorias.push({ id:'cat-'+demoNextId++, nombre, icono });
     } else {
       try {
-        const saved = await sb('categorias', { method:'POST', body: JSON.stringify({nombre,icono}) });
+        const saved = await sb('categorias_qb', { method:'POST', body: JSON.stringify({nombre,icono}) });
         categorias.push(Array.isArray(saved)?saved[0]:saved);
       } catch(e) { toast('Error: '+e.message); return; }
     }
@@ -2215,7 +2235,7 @@ async function eliminarCategoria(id) {
   if (!confirm('¿Eliminar categoría "'+c.nombre+'"?')) return;
   if (DEMO) { categorias = categorias.filter(x=>x.id!==id); }
   else {
-    try { await sb('categorias?id=eq.'+id, { method:'DELETE', headers:{Prefer:'return=minimal'} }); categorias = categorias.filter(x=>x.id!==id); }
+    try { await sb('categorias_qb?id=eq.'+id, { method:'DELETE', headers:{Prefer:'return=minimal'} }); categorias = categorias.filter(x=>x.id!==id); }
     catch(e) { toast('Error: '+e.message); return; }
   }
   renderCategorias();
@@ -2223,7 +2243,7 @@ async function eliminarCategoria(id) {
 }
 
 // ══════════════════════════════════════════════
-//  CAMBIAR CONTRASEÑA (local)
+//  CAMBIAR CONTRASEÑA (Supabase Auth, solo consorcio)
 // ══════════════════════════════════════════════
 async function cambiarPass() {
   const usuario = document.getElementById('pass-usuario').value;
@@ -2234,26 +2254,23 @@ async function cambiarPass() {
   const ok      = document.getElementById('pass-ok');
   err.classList.remove('show'); ok.classList.remove('show');
 
-  // Validar contraseña actual solo para admin
-  if (usuario === 'admin' && actual !== USERS.admin.pass) {
-    err.textContent='Contraseña actual incorrecta.'; err.classList.add('show'); return;
-  }
-  if (nueva.length < 4) { err.textContent='La nueva contraseña es muy corta.'; err.classList.add('show'); return; }
+  if (nueva.length < 8) { err.textContent='La nueva contraseña debe tener al menos 8 caracteres.'; err.classList.add('show'); return; }
   if (nueva !== rep) { err.textContent='Las contraseñas no coinciden.'; err.classList.add('show'); return; }
 
-  const claveConfig = usuario === 'admin' ? 'pass_admin' : 'pass_vecino';
-
   try {
-    if (!DEMO) {
-      const existing = await sb('config?clave=eq.' + claveConfig);
-      if (existing && existing.length > 0) {
-        await sb('config?clave=eq.' + claveConfig, { method: 'PATCH', body: JSON.stringify({ valor: nueva }) });
-      } else {
-        await sb('config', { method: 'POST', body: JSON.stringify({ clave: claveConfig, valor: nueva }) });
+    if (usuario === 'admin') {
+      // Confirmar la contraseña actual volviendo a iniciar sesión
+      try {
+        const data = await authFetch('token?grant_type=password', { email: emailDeUsuario(currentUser.user), password: actual });
+        guardarSesion(data);
+      } catch(e) {
+        err.textContent='Contraseña actual incorrecta.'; err.classList.add('show'); return;
       }
+      await authFetch('user', { password: nueva }, await getAccessToken());
+    } else {
+      await sb('rpc/qb_cambiar_pass_vecino', { method: 'POST', body: JSON.stringify({ nueva }) });
     }
-    USERS[usuario].pass = nueva;
-    ok.textContent = 'Contraseña de ' + (usuario === 'admin' ? 'Admin' : 'Vecino') + ' actualizada ✓';
+    ok.textContent = 'Contraseña de ' + (usuario === 'admin' ? 'Consorcio' : 'Vecino') + ' actualizada ✓';
     ok.classList.add('show');
     setTimeout(()=>closeModal('modal-pass'), 1400);
   } catch(e) {
@@ -2302,6 +2319,15 @@ async function enviarSMS(telefono, mensaje) {
   } catch(e) {
     console.warn('SMS no enviado:', e.message);
   }
+}
+
+// Escapa texto antes de insertarlo como HTML
+function esc(v) {
+  return String(v ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+}
+// Solo URLs http(s) para comprobantes
+function urlSegura(u) {
+  return /^https?:\/\//i.test(u || '') ? u : '';
 }
 
 function periodoHoy() {
